@@ -1,0 +1,144 @@
+name: "Self-Host Release"
+
+on:
+  push:
+    tags:
+      - "selfhost-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag to publish (defaults to a timestamp on dispatch runs)"
+        required: false
+        type: string
+      web_url:
+        description: "Public URL baked into the web client bundle (defaults to the CAP_WEB_URL repo variable)"
+        required: false
+        type: string
+      latest:
+        description: "Also move the :latest tag"
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: selfhost-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      # amd64 only: kt022 is x86_64. Building a single platform also removes the
+      # need for upstream's push-by-digest plus manifest-merge job.
+      matrix:
+        include:
+          - image: cap-web
+            context: .
+            file: apps/web/Dockerfile
+            bake_web_url: true
+          - image: cap-media-server
+            context: ./apps/media-server
+            file: ./apps/media-server/Dockerfile.standalone
+            bake_web_url: false
+      fail-fast: false
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_WEB_URL: ${{ inputs.web_url }}
+          VARS_WEB_URL: ${{ vars.CAP_WEB_URL }}
+          INPUT_LATEST: ${{ inputs.latest }}
+          OWNER: ${{ github.repository_owner }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            image_tag="$REF_NAME"
+          else
+            image_tag="${INPUT_TAG:-manual-$(date -u +%Y%m%d-%H%M%S)}"
+          fi
+          [[ "$image_tag" =~ ^[A-Za-z0-9._-]+$ ]]
+
+          web_url="${INPUT_WEB_URL:-${VARS_WEB_URL:-http://localhost:3000}}"
+          repo="ghcr.io/${OWNER@L}/${IMAGE}"
+
+          tags="${repo}:${image_tag}"
+          if [[ "$REF_TYPE" == "tag" || "$INPUT_LATEST" == "true" ]]; then
+            tags="${tags}"$'\n'"${repo}:latest"
+          fi
+
+          echo "web_url=${web_url}" >>"$GITHUB_OUTPUT"
+          echo "image_tag=${image_tag}" >>"$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            echo "$tags"
+            echo "EOF"
+          } >>"$GITHUB_OUTPUT"
+
+      # next.config.mjs loads the repo-root .env, and @cap/env requires a web URL
+      # to be present for the build to typecheck.
+      - name: Create .env file
+        if: matrix.bake_web_url
+        env:
+          WEB_URL: ${{ steps.meta.outputs.web_url }}
+        run: |
+          set -euo pipefail
+          printf 'WEB_URL=%s\n' "$WEB_URL" >.env
+          printf 'NEXT_PUBLIC_DOCKER_BUILD=true\n' >>.env
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: ${{ matrix.bake_web_url && format('NEXT_PUBLIC_WEB_URL={0}', steps.meta.outputs.web_url) || '' }}
+          cache-from: type=gha,scope=selfhost-${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=selfhost-${{ matrix.image }}
+
+      - name: Summary
+        env:
+          IMAGE: ${{ matrix.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          WEB_URL: ${{ steps.meta.outputs.web_url }}
+          BAKED: ${{ matrix.bake_web_url }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### ${IMAGE}"
+            echo '```'
+            echo "$TAGS"
+            echo '```'
+            if [[ "$BAKED" == "true" ]]; then
+              echo "Client bundle baked with \`NEXT_PUBLIC_WEB_URL=${WEB_URL}\`"
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
