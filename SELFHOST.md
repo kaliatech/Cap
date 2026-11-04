@@ -45,6 +45,32 @@ overwrite a variable the Dockerfile already set with `ENV`, and Next inlines
 The change keeps the same default, so a plain `docker build` behaves exactly as
 upstream does.
 
+## Planned: drop the Dockerfile patch entirely
+
+The baked URL is a stopgap. Cap already carries the URL to the browser at
+runtime: `app/Layout/AppProviders.tsx` is a server component that reads
+`WEB_URL` per request and passes it through `PublicEnvContext`, which client
+components read with `usePublicEnv()`. `ShareHeader`, `ShareLinkDialog` and
+`AuthOverlay` already do this and are correct no matter what was baked.
+
+Five client components bypass that channel and read
+`buildEnv.NEXT_PUBLIC_WEB_URL` directly, so only they depend on the build-time
+value:
+
+- `app/s/[videoId]/_components/ShareableLinkLimitOverlay.tsx`
+- `app/s/[videoId]/_components/PasswordGate.tsx`
+- `app/s/[videoId]/_components/AccessStates.tsx`
+- `app/s/[videoId]/_components/PendingRecordingShare.tsx`
+- `components/LinkifiedText.tsx`
+
+Switching those five to `usePublicEnv()` makes the image URL-agnostic, so a URL
+change becomes an `.env` edit instead of a rebuild, and `apps/web/Dockerfile`
+can go back to matching upstream.
+
+Do this once the stack is confirmed working at the baked URL, as its own commit,
+and send it upstream as a PR. It reads as a bug fix rather than a fork-specific
+change.
+
 ## Syncing with upstream
 
 ```bash
