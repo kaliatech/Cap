@@ -80,12 +80,16 @@ git merge --ff-only upstream/main
 git push
 
 git checkout selfhost
-git merge main
-git push
+git rebase upstream/main
+git push --force-with-lease
 ```
 
-Merge rather than rebase. Release tags point at commits on `selfhost`, and a
-rebase would strand them on commits that are no longer ancestors of the branch.
+Rebase, so `selfhost` stays `upstream/main` plus the two delta commits and
+never accumulates a merge commit per sync. Two consequences. It force-pushes
+the fork's default branch, which is safe here because nothing else tracks it.
+And the release tags stop being ancestors of `selfhost`; they still resolve to
+valid commits, so `git checkout selfhost-2026.11.05.1` still gives the exact
+tree that built that image.
 
 The only file that can conflict is `apps/web/Dockerfile`, and only if upstream
 touches that one `ENV` line. Keep the `ARG` plus `ENV` pair and take whatever
