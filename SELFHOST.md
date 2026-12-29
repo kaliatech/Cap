@@ -45,31 +45,35 @@ overwrite a variable the Dockerfile already set with `ENV`, and Next inlines
 The change keeps the same default, so a plain `docker build` behaves exactly as
 upstream does.
 
-## Planned: drop the Dockerfile patch entirely
+## Dropping the Dockerfile patch
 
-The baked URL is a stopgap. Cap already carries the URL to the browser at
-runtime: `app/Layout/AppProviders.tsx` is a server component that reads
+The baked URL is a stopgap. Cap carries the URL to the browser at runtime
+already: `app/Layout/AppContexts.tsx` is an async server component that reads
 `WEB_URL` per request and passes it through `PublicEnvContext`, which client
-components read with `usePublicEnv()`. `ShareHeader`, `ShareLinkDialog` and
-`AuthOverlay` already do this and are correct no matter what was baked.
+components read with `usePublicEnv()`.
 
-Five client components bypass that channel and read
-`buildEnv.NEXT_PUBLIC_WEB_URL` directly, so only they depend on the build-time
-value:
+Five share-page client components used to bypass that channel and read
+`buildEnv.NEXT_PUBLIC_WEB_URL` directly. That was fixed upstream in
+[#3768](https://github.com/CapSoftware/Cap/pull/3768), merged 2026-12-25, so
+those five are now URL-agnostic.
 
-- `app/s/[videoId]/_components/ShareableLinkLimitOverlay.tsx`
-- `app/s/[videoId]/_components/PasswordGate.tsx`
-- `app/s/[videoId]/_components/AccessStates.tsx`
-- `app/s/[videoId]/_components/PendingRecordingShare.tsx`
-- `components/LinkifiedText.tsx`
+That is not yet enough to drop the patch. `apps/web/utils/helpers.ts` exports
+`classNames`, which dozens of client components import, and the same module
+evaluates at import time:
 
-Switching those five to `usePublicEnv()` makes the image URL-agnostic, so a URL
-change becomes an `.env` edit instead of a rebuild, and `apps/web/Dockerfile`
-can go back to matching upstream.
+```ts
+export const allowedOrigins = [buildEnv.NEXT_PUBLIC_WEB_URL, ...];
+```
 
-Do this once the stack is confirmed working at the baked URL, as its own commit,
-and send it upstream as a PR. It reads as a bug fix rather than a fork-specific
-change.
+So the baked value still reaches client bundles. `allowedOrigins` is only read
+by server-side CORS code and webpack may drop it from the client graph, which
+would make the patch removable, but that has not been verified against a real
+build.
+
+To settle it: build the image without the patch, then grep the emitted client
+chunks under `.next/static` for `localhost:3000` and check whether any hit sits
+on a path a browser actually runs. Until then the patch stays, and the cost of
+keeping it is one line of conflict surface per sync.
 
 ## Syncing with upstream
 
@@ -77,14 +81,29 @@ change.
 git fetch upstream
 git checkout main
 git merge --ff-only upstream/main
+
+gh api -X PUT repos/kaliatech/Cap/actions/permissions -F enabled=false
 git push
+# GitHub registers upstream's new workflows only once they are pushed, and they
+# arrive enabled. Actions is off here so that push cannot start them.
+gh api repos/kaliatech/Cap/actions/workflows --paginate \
+  --jq '.workflows[] | select(.path != ".github/workflows/fork-release.yml") | .id' \
+  | xargs -I{} gh api -X PUT repos/kaliatech/Cap/actions/workflows/{}/disable
+gh api -X PUT repos/kaliatech/Cap/actions/permissions -F enabled=true -f allowed_actions=all
 
 git checkout selfhost
 git rebase upstream/main
 git push --force-with-lease
 ```
 
-Rebase, so `selfhost` stays `upstream/main` plus the two delta commits and
+Disabling Actions around the `main` push is the part that is easy to get wrong.
+A new upstream workflow does not exist for GitHub until the push that carries
+it, so it cannot be disabled in advance, and most of upstream's workflows
+trigger on push to `main`. Disabling the workflow afterwards is too late; it has
+already started. On 2026-12-29 `Windows CLI Studio` arrived this way and had to
+be cancelled mid-run.
+
+Rebase, so `selfhost` stays `upstream/main` plus the delta commits and
 never accumulates a merge commit per sync. Two consequences. It force-pushes
 the fork's default branch, which is safe here because nothing else tracks it.
 And the release tags stop being ancestors of `selfhost`; they still resolve to
@@ -124,7 +143,7 @@ client bundle.
 
 ## Actions
 
-GitHub disables Actions on new forks. Upstream has 27 workflows, most of which
+GitHub disables Actions on new forks. Upstream has 37 workflows, most of which
 fire on push to `main` or on a schedule and are useless here. Enable Actions,
 then disable everything except `fork-release.yml`:
 
@@ -136,7 +155,8 @@ gh api repos/kaliatech/Cap/actions/workflows --jq '.workflows[] | select(.path !
   | xargs -I{} gh api -X PUT repos/kaliatech/Cap/actions/workflows/{}/disable
 ```
 
-Re-run the disable loop after an upstream merge that adds new workflows.
+The sync procedure above runs this loop with Actions switched off, which is
+what keeps a newly arrived upstream workflow from firing on the `main` push.
 
 ## Deployment
 
