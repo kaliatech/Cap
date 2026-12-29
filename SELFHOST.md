@@ -82,26 +82,33 @@ git fetch upstream
 git checkout main
 git merge --ff-only upstream/main
 
+# GitHub registers upstream's new workflows only once they are pushed, and
+# they arrive enabled. Switch Actions off across both pushes so neither can
+# start them.
 gh api -X PUT repos/kaliatech/Cap/actions/permissions -F enabled=false
+
 git push
-# GitHub registers upstream's new workflows only once they are pushed, and they
-# arrive enabled. Actions is off here so that push cannot start them.
-gh api repos/kaliatech/Cap/actions/workflows --paginate \
-  --jq '.workflows[] | select(.path != ".github/workflows/fork-release.yml") | .id' \
-  | xargs -I{} gh api -X PUT repos/kaliatech/Cap/actions/workflows/{}/disable
-gh api -X PUT repos/kaliatech/Cap/actions/permissions -F enabled=true -f allowed_actions=all
 
 git checkout selfhost
 git rebase upstream/main
 git push --force-with-lease
+
+gh api repos/kaliatech/Cap/actions/workflows --paginate \
+  --jq '.workflows[] | select(.path != ".github/workflows/fork-release.yml") | .id' \
+  | xargs -I{} gh api -X PUT repos/kaliatech/Cap/actions/workflows/{}/disable
+gh api -X PUT repos/kaliatech/Cap/actions/permissions -F enabled=true -f allowed_actions=all
 ```
 
-Disabling Actions around the `main` push is the part that is easy to get wrong.
-A new upstream workflow does not exist for GitHub until the push that carries
-it, so it cannot be disabled in advance, and most of upstream's workflows
-trigger on push to `main`. Disabling the workflow afterwards is too late; it has
-already started. On 2026-12-29 `Windows CLI Studio` arrived this way and had to
-be cancelled mid-run.
+Tag the release only after Actions is back on, or the release build will not
+start.
+
+Disabling Actions around both pushes is the part that is easy to get wrong. A
+new upstream workflow does not exist for GitHub until a push carries it, so it
+cannot be disabled in advance, and most of upstream's workflows trigger on push
+to `main`. Disabling one afterwards is too late; it has already started. Both
+branches carry upstream's workflow files, so both pushes register new ones. On
+2026-12-29 `Windows CLI Studio` arrived on the `main` push and had to be
+cancelled mid-run, and three more appeared on the `selfhost` push.
 
 Rebase, so `selfhost` stays `upstream/main` plus the delta commits and
 never accumulates a merge commit per sync. Two consequences. It force-pushes
